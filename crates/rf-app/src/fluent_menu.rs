@@ -81,7 +81,7 @@ pub enum Item {
         label: SharedString,
         icon: MenuIcon,
         items: Sub,
-        /// What a click on the row itself does (the submenu still opens on hover and with the right arrow). "Sıkıştır" compresses
+        /// What a click on the row itself does (the submenu still opens on hover and with the arrow that points into it). "Sıkıştır" compresses
         /// in the default format with a click (Discord: "be able to just click compress from the get-go").
         click: Option<Run>,
     },
@@ -1117,6 +1117,23 @@ fn menu_y(ay: f32, bottom: f32, py: f32, h: f32) -> f32 {
     py.clamp(ay + EDGE, (bottom - EDGE - h).max(ay + EDGE))
 }
 
+// A submenu follows the menu's reading direction (#3383), unless the screen edge leaves no room.
+fn submenu_x(left: f32, right: f32, parent_x: f32, width: f32, rtl: bool) -> f32 {
+    let before = parent_x - width + 2.;
+    let after = parent_x + width - 2.;
+    if rtl && before >= left + EDGE {
+        before
+    } else if after + width <= right - EDGE {
+        after
+    } else {
+        before.max(left + EDGE)
+    }
+}
+
+fn submenu_keys(rtl: bool) -> (&'static str, &'static str) {
+    if rtl { ("left", "right") } else { ("right", "left") }
+}
+
 fn keep_open_before_inlined(open: &[usize], inlined_at: Option<usize>) -> bool {
     match (open.first(), inlined_at) {
         (Some(&open_ix), Some(at)) => open_ix < at,
@@ -1287,7 +1304,7 @@ impl MenuView {
         self.activate_as(level, ix, false, window, cx)
     }
 
-    /// `open_sub`: a submenu row opens its submenu even when a click on it does something (the right arrow).
+    /// `open_sub`: the arrow into a submenu opens it even when a click on the row does something else.
     fn activate_as(&mut self, level: usize, ix: usize, open_sub: bool, window: &mut Window, cx: &mut Context<Self>) {
         let levels = self.levels();
         let Some(item) = levels.get(level).and_then(|l| l.get(ix)).cloned() else { return };
@@ -1362,6 +1379,7 @@ impl MenuView {
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
+        let (open_submenu, close_submenu) = submenu_keys(crate::i18n::is_rtl());
         match key {
             "escape" => close(window, cx),
             "down" | "up" => {
@@ -1376,7 +1394,7 @@ impl MenuView {
                 }
                 cx.notify();
             }
-            "right" => {
+            key if key == open_submenu => {
                 if let Some((lv, ix)) = self.hl {
                     let is_sub = self.levels().get(lv).and_then(|l| l.get(ix)).is_some_and(|i| matches!(i, Item::Sub { .. }));
                     if is_sub {
@@ -1384,7 +1402,7 @@ impl MenuView {
                     }
                 }
             }
-            "left" => {
+            key if key == close_submenu => {
                 if let Some((lv, _)) = self.hl.filter(|(lv, _)| *lv > 0) {
                     let parent = self.open[lv - 1];
                     self.open.truncate(lv - 1);
@@ -1897,11 +1915,12 @@ impl MenuView {
 
     /// Rects of every visible level inside `area`, for a menu opened at `anchor` (same space:
     /// window-local for the in-window menu, screen for popups). Fixed width + known row heights
-    /// mean positions are computed, not measured, so cascading submenus flip left / move up
-    /// before the first frame.
+    /// mean positions are computed, not measured, so cascading submenus can move to the other
+    /// side or up before the first frame.
     fn layout(&self, area: Bounds<Pixels>, anchor: Point<Pixels>) -> Vec<Bounds<Pixels>> {
         let levels = self.levels();
         let m = liquid::metrics(self.liquid);
+        let rtl = crate::i18n::is_rtl();
         let (ax, ay) = (f32::from(area.origin.x), f32::from(area.origin.y));
         let (right, bottom) = (ax + f32::from(area.size.width), ay + f32::from(area.size.height));
         let max_h = (bottom - ay - 2. * EDGE).max(m.row_h);
@@ -1928,11 +1947,7 @@ impl MenuView {
                     // (a parent that scrolls: where the row is now; the offset is 0 or below)
                     let scrolled = f32::from(self.scroll_of(lv - 1).offset().y);
                     let row_y = py0 + m.pad_y + if parent_quick { quick_h(&m) } else { 0. } + parent[..ix].iter().map(|i| i.height(&m)).sum::<f32>() + scrolled;
-                    let mut x = px0 + self.width() - 2.;
-                    if x + self.width() > right - EDGE {
-                        x = px0 - self.width() + 2.;
-                    }
-                    x = x.max(ax + EDGE);
+                    let x = submenu_x(ax, right, px0, self.width(), rtl);
                     let mut y = row_y - m.pad_y;
                     if y + h > bottom - EDGE {
                         y = (bottom - EDGE - h).max(ay + EDGE);
@@ -2341,6 +2356,23 @@ mod tests {
         let m = super::liquid::metrics(false);
         assert_eq!(super::quick_sep_bottom(&m), (m.sep_h - 1.) / 2.);
         assert_eq!(super::quick_h(&m), super::quick_row_h() + 1. + (m.sep_h - 1.) / 2.);
+    }
+
+    #[test]
+    fn submenus_follow_reading_direction_with_room_on_both_sides() {
+        use super::{submenu_keys, submenu_x};
+        assert_eq!(submenu_x(0., 1000., 400., 200., false), 598.);
+        assert_eq!(submenu_x(0., 1000., 400., 200., true), 202.);
+        assert_eq!(submenu_keys(false), ("right", "left"));
+        assert_eq!(submenu_keys(true), ("left", "right"));
+    }
+
+    #[test]
+    fn submenus_move_to_the_other_side_at_the_screen_edge() {
+        use super::submenu_x;
+        assert_eq!(submenu_x(0., 1000., 750., 200., false), 552.);
+        assert_eq!(submenu_x(-1000., 0., -920., 200., true), -722.);
+        assert_eq!(submenu_x(0., 400., 80., 220., true), 8.);
     }
 
     /// Issues 2115, 2756: a lazy submenu opened while loading degrades after the wait instead of
